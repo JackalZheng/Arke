@@ -168,6 +168,20 @@ impl Explorer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Default behavior (no Shift): Show native Windows context menu.
+        // Shift+right-click: Show Arke's custom menu.
+        #[cfg(windows)]
+        if !extended {
+            if let Some(result) = self.try_show_native_menu(position, extended, window) {
+                match result {
+                    Ok(()) => return,
+                    Err(e) => {
+                        log::warn!("Failed to show native context menu: {e:?}, falling back to Arke menu");
+                    }
+                }
+            }
+        }
+
         let targets = self.menu_targets();
         let (mut menu, early_events) = match self.context_menu.early.take() {
             Some(early)
@@ -191,6 +205,73 @@ impl Explorer {
         // What came back while the button was down.
         for event in early_events {
             self.handle_shell_menu_event(event, cx);
+        }
+    }
+
+    /// Try to show the native Windows context menu. Returns None on non-Windows, or Some(result).
+    #[cfg(windows)]
+    fn try_show_native_menu(
+        &mut self,
+        position: Point<Pixels>,
+        extended: bool,
+        window: &Window,
+    ) -> Option<Result<(), crate::shell::ShellError>> {
+        // Get paths to show menu for
+        let targets = self.menu_targets();
+        let background = targets.is_empty();
+        let paths: Vec<PathBuf> = if background {
+            self.current_path().map(PathBuf::from).into_iter().collect()
+        } else {
+            targets.iter().map(|(p, _)| p.clone()).collect()
+        };
+        
+        if paths.is_empty() {
+            return Some(Ok(()));
+        }
+
+        // Request a shell menu session
+        let session = match self.services.shell.shell_menu(&paths, background, extended) {
+            Ok(menu) => menu.session,
+            Err(e) => return Some(Err(e)),
+        };
+
+        // Convert window position to screen coordinates
+        let screen_pos = window.content_bounds().map(|bounds| {
+            gpui::Point {
+                x: bounds.left() + position.x,
+                y: bounds.top() + position.y,
+            }
+        }).unwrap_or(position);
+
+        // Show native menu and get selected command
+        let result = self.services.shell.show_native_shell_menu(
+            session,
+            screen_pos.x.0 as i32,
+            screen_pos.y.0 as i32,
+            Some(window.handle()),
+        );
+
+        match result {
+            Ok(Some(cmd_id)) => {
+                // User selected a command, invoke it
+                let invoke_result = self.services.shell.invoke_shell_menu(
+                    session,
+                    cmd_id,
+                    position,
+                    None, // No GPUI window handle needed for invocation
+                );
+                self.services.shell.release_shell_menu(session);
+                Some(invoke_result.map(|_| ()))
+            }
+            Ok(None) => {
+                // User cancelled
+                self.services.shell.release_shell_menu(session);
+                Some(Ok(()))
+            }
+            Err(e) => {
+                self.services.shell.release_shell_menu(session);
+                Some(Err(e))
+            }
         }
     }
 
