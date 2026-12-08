@@ -491,10 +491,6 @@ pub fn show_native_menu(
     screen_y: i32,
     owner: Option<WindowRef>,
 ) -> Result<Option<u32>, PlatformError> {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-    };
-
     let (done, result) = flume::bounded(1);
     
     // Send request to show native menu on the menu thread
@@ -1633,7 +1629,7 @@ fn show_native_in(
     let selected = unsafe {
         TrackPopupMenuEx(
             session.hmenu,
-            TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            (TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD).0,
             screen_x,
             screen_y,
             owner_hwnd,
@@ -1641,12 +1637,14 @@ fn show_native_in(
         )
     };
 
-    if selected == 0 {
+    // With TPM_RETURNCMD, TrackPopupMenuEx returns the command ID directly in .0 (0 means cancelled)
+    if selected.0 == 0 {
         // User cancelled the menu
         return Ok(None);
     }
 
-    Ok(Some(selected as u32))
+    // The command ID is in .0 as i32, cast to u32
+    Ok(Some(selected.0 as i32 as u32))
 }
 
 fn invoke_in(
