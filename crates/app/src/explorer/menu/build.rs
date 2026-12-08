@@ -236,29 +236,29 @@ impl Explorer {
         };
 
         // Convert window position to screen coordinates
-        let screen_pos = window.content_bounds().map(|bounds| {
-            gpui::Point {
-                x: bounds.left() + position.x,
-                y: bounds.top() + position.y,
-            }
-        }).unwrap_or(position);
+        let (screen_x, screen_y) = crate::popup::to_screen(window, position);
 
         // Show native menu and get selected command
         let result = self.services.shell.show_native_shell_menu(
             session,
-            screen_pos.x.0 as i32,
-            screen_pos.y.0 as i32,
-            Some(window.handle()),
+            screen_x,
+            screen_y,
+            Some(self.owner),
         );
 
         match result {
             Ok(Some(cmd_id)) => {
                 // User selected a command, invoke it
+                let scale = window.scale_factor();
+                let client = (
+                    (f32::from(position.x) * scale).round() as i32,
+                    (f32::from(position.y) * scale).round() as i32,
+                );
                 let invoke_result = self.services.shell.invoke_shell_menu(
                     session,
                     cmd_id,
-                    position,
-                    None, // No GPUI window handle needed for invocation
+                    client,
+                    Some(self.owner),
                 );
                 self.services.shell.release_shell_menu(session);
                 Some(invoke_result.map(|_| ()))

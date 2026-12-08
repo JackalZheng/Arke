@@ -114,6 +114,7 @@ enum HostRequest {
     },
     /// Shows the native Windows menu at screen coordinates and waits for selection.
     ShowNative {
+        id: u64,
         session: u64,
         screen_x: i32,
         screen_y: i32,
@@ -334,12 +335,13 @@ where
                     }
                 }
                 HostRequest::ShowNative {
+                    id,
                     session,
                     screen_x,
                     screen_y,
                     owner,
                 } => host_reply(
-                    0, // This request has no ID, response goes directly to channel
+                    id,
                     crate::platform::context_menu::show_native_menu(session, screen_x, screen_y, owner)
                         .map(Reply::NativeSelected),
                 ),
@@ -1846,32 +1848,38 @@ pub(crate) fn show_native(
 ) -> Result<Option<u32>, ShellError> {
     let generation = session >> 32;
     if generation == IN_PROCESS {
-        return crate::platform::context_menu::show_native_menu(session, screen_x, screen_y, owner);
+        return crate::platform::context_menu::show_native_menu(session, screen_x, screen_y, owner)
+            .map_err(ShellError::from);
     }
-    // With the host: send it over its pipe. Waits for the user to select something (or cancel),
-    // which may take a while, so call from a background thread.
-    let gate = HostGate::new_invoke(generation)?;
-    let channel = gate.channel();
+    // With the host: send it over its pipe. The menu is shown synchronously.
+    // This blocks until the user selects or cancels, which may take a while.
+    let (generation, wait) = with_host(|h| {
+        let wait = submit(h, |id| HostRequest::ShowNative {
+            id,
+            session: session & 0xFFFF_FFFF,
+            screen_x,
+            screen_y,
+            owner,
+        })?;
+        Ok((h.generation, wait))
+    })?;
     
-    let request = HostRequest::ShowNative {
-        session,
-        screen_x,
-        screen_y,
-        owner,
-    };
-    
-    channel
-        .send(request)
-        .or(Err(ShellError::Unavailable))?;
-    
-    let response = channel
-        .recv_timeout(Duration::from_secs(300))
-        .or(Err(ShellError::Timeout))?;
-    
-    match response {
-        Ok(Reply::NativeSelected(cmd_id)) => Ok(cmd_id),
-        Err(e) => Err(e),
-        Ok(_) => Err(ShellError::Unexpected),
+    match wait.recv_timeout(Duration::from_secs(60)) {
+        Ok(Ok(Reply::NativeSelected(cmd_id))) => Ok(cmd_id),
+        Ok(Ok(_)) => {
+            log::warn!("menu host: unexpected reply to ShowNative");
+            Err(ShellError::MenuExpired)
+        }
+        Ok(Err(e)) => Err(e),
+        Err(_timeout) => {
+            // Check if the host is still alive
+            if let Some(host) = HOST.lock().as_ref() {
+                if host.generation == generation && host.alive() {
+                    log::warn!("menu host: ShowNative timed out");
+                }
+            }
+            Err(ShellError::MenuExpired)
+        }
     }
 }
 

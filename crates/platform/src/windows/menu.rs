@@ -1644,7 +1644,7 @@ fn show_native_in(
     }
 
     // The command ID is in .0 as i32, cast to u32
-    Ok(Some(selected.0 as i32 as u32))
+    Ok(Some(selected.0 as u32))
 }
 
 fn invoke_in(
