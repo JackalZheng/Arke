@@ -123,6 +123,14 @@ enum Request {
         handler: MenuHandler,
         done: flume::Sender<Result<ShellMenu, PlatformError>>,
     },
+    /// Show the native Windows menu at screen coordinates and return the selected command ID.
+    ShowNative {
+        session: u64,
+        screen_x: i32,
+        screen_y: i32,
+        owner: Option<WindowRef>,
+        done: flume::Sender<Result<Option<u32>, PlatformError>>,
+    },
     Invoke {
         session: u64,
         id: u32,
@@ -474,6 +482,42 @@ pub fn query_timed(
         .map_err(|_hung_up| PlatformError::MenuThreadNoReply)?
 }
 
+/// Shows the native Windows context menu at the specified screen position.
+/// Returns the selected command ID, or None if the menu was cancelled.
+/// Blocks on the STA thread, so call from a background thread.
+pub fn show_native_menu(
+    session: u64,
+    screen_x: i32,
+    screen_y: i32,
+    owner: Option<WindowRef>,
+) -> Result<Option<u32>, PlatformError> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    };
+
+    let (done, result) = flume::bounded(1);
+    
+    // Send request to show native menu on the menu thread
+    let request = Request::ShowNative {
+        session,
+        screen_x,
+        screen_y,
+        owner,
+        done,
+    };
+    
+    let part = take_part(session);
+    let thread = match &part {
+        Some(part) => &part.thread,
+        None => menu_thread().ok_or(PlatformError::MenuThreadStart)?,
+    };
+    
+    thread.send(request)?;
+    result
+        .recv()
+        .map_err(|_hung_up| PlatformError::MenuThreadNoReply)?
+}
+
 /// Invokes a menu item. Commands may open windows or run long, so call from a background thread.
 pub fn invoke(
     session: u64,
@@ -634,6 +678,20 @@ fn handle(request: Request, window: HWND) {
         } => {
             CURRENT.with(|c| c.borrow_mut().take());
             let _ = done.send(build_drop_handler(&paths, &folder, &handler, window));
+        }
+        Request::ShowNative {
+            session,
+            screen_x,
+            screen_y,
+            owner,
+            done,
+        } => {
+            let current = CURRENT.with(|c| c.borrow_mut().take());
+            let result = match current {
+                Some(s) if s.id == session => show_native_in(&s, screen_x, screen_y, owner),
+                _ => Err(PlatformError::MenuExpired),
+            };
+            let _ = done.send(result);
         }
         Request::Invoke {
             session,
@@ -1555,6 +1613,40 @@ pub fn keyboard_cues_always() -> bool {
         )
     };
     asked.is_ok() && on.as_bool()
+}
+
+/// Shows the native Windows menu and returns the selected command ID (if any).
+fn show_native_in(
+    session: &Session,
+    screen_x: i32,
+    screen_y: i32,
+    owner: Option<WindowRef>,
+) -> Result<Option<u32>, PlatformError> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    };
+
+    let owner_hwnd = owner.map_or(session.owner, |h| HWND(h.raw() as *mut _));
+    
+    // Forward menu messages to the IContextMenu interface
+    // SAFETY: hmenu is a valid menu handle from the session, owner_hwnd is valid
+    let selected = unsafe {
+        TrackPopupMenuEx(
+            session.hmenu,
+            TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            screen_x,
+            screen_y,
+            owner_hwnd,
+            None,
+        )
+    };
+
+    if selected == 0 {
+        // User cancelled the menu
+        return Ok(None);
+    }
+
+    Ok(Some(selected as u32))
 }
 
 fn invoke_in(

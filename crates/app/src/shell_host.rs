@@ -112,6 +112,13 @@ enum HostRequest {
     Warm {
         menus: Vec<(PathBuf, bool)>,
     },
+    /// Shows the native Windows menu at screen coordinates and waits for selection.
+    ShowNative {
+        session: u64,
+        screen_x: i32,
+        screen_y: i32,
+        owner: Option<WindowRef>,
+    },
     Invoke {
         id: u64,
         session: u64,
@@ -218,6 +225,8 @@ enum Reply {
     /// Whether the file was handed to the app ([`HostRequest::OpenWithInvoke`]): `false` when
     /// Windows no longer offers it for the type.
     OpenedWith(bool),
+    /// The native menu was shown and a command was selected (or None if cancelled).
+    NativeSelected(Option<u32>),
     /// The host has warmed up (sent as [`WARM_REPLY`], unasked).
     Warm,
     /// A whole menu has been read for [`STUCK_AFTER`] (sent as [`STUCK_REPLY`], unasked): where it
@@ -324,6 +333,16 @@ where
                         .map_err(|e| e.to_string()),
                     }
                 }
+                HostRequest::ShowNative {
+                    session,
+                    screen_x,
+                    screen_y,
+                    owner,
+                } => host_reply(
+                    0, // This request has no ID, response goes directly to channel
+                    crate::platform::context_menu::show_native_menu(session, screen_x, screen_y, owner)
+                        .map(Reply::NativeSelected),
+                ),
                 HostRequest::Release { session } => {
                     crate::platform::context_menu::release(session);
                     continue;
@@ -1814,6 +1833,45 @@ pub(crate) fn fill_submenu(session: u64, index: u32) -> Result<Vec<ShellMenuEntr
         Ok(Err(e)) => Err(e),
         Err(flume::RecvTimeoutError::Timeout) => Err(ShellError::HostTimeout),
         Ok(Ok(_)) | Err(flume::RecvTimeoutError::Disconnected) => Err(ShellError::HostGone),
+    }
+}
+
+/// Shows the native Windows context menu and returns the selected command ID.
+/// Returns `Ok(None)` if the menu was cancelled. Call from a background thread.
+pub(crate) fn show_native(
+    session: u64,
+    screen_x: i32,
+    screen_y: i32,
+    owner: Option<WindowRef>,
+) -> Result<Option<u32>, ShellError> {
+    let generation = session >> 32;
+    if generation == IN_PROCESS {
+        return crate::platform::context_menu::show_native_menu(session, screen_x, screen_y, owner);
+    }
+    // With the host: send it over its pipe. Waits for the user to select something (or cancel),
+    // which may take a while, so call from a background thread.
+    let gate = HostGate::new_invoke(generation)?;
+    let channel = gate.channel();
+    
+    let request = HostRequest::ShowNative {
+        session,
+        screen_x,
+        screen_y,
+        owner,
+    };
+    
+    channel
+        .send(request)
+        .or(Err(ShellError::Unavailable))?;
+    
+    let response = channel
+        .recv_timeout(Duration::from_secs(300))
+        .or(Err(ShellError::Timeout))?;
+    
+    match response {
+        Ok(Reply::NativeSelected(cmd_id)) => Ok(cmd_id),
+        Err(e) => Err(e),
+        Ok(_) => Err(ShellError::Unexpected),
     }
 }
 

@@ -1147,6 +1147,18 @@ pub(crate) trait Shell: Send + Sync + 'static {
     fn shell_menu_prefetch(&self) -> bool {
         true
     }
+    /// Shows the native Windows context menu at screen coordinates and returns the selected
+    /// command ID. Returns `Ok(None)` if the menu was cancelled. Background thread.
+    #[expect(unused_variables, reason = "unported platforms stub this")]
+    fn show_native_shell_menu(
+        &self,
+        session: u64,
+        screen_x: i32,
+        screen_y: i32,
+        owner: Option<WindowRef>,
+    ) -> Result<Option<u32>, ShellError> {
+        Err(ShellError::Unsupported)
+    }
     /// Invokes entry `id` from [`Shell::shell_menu`]; the menu is released afterwards. `client_point` is where the
     /// right click happened (physical pixels in Arke's client area); some commands open windows there. Background thread.
     fn invoke_shell_menu(

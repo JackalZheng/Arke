@@ -1354,6 +1354,17 @@ impl Shell for WinShell {
         crate::shell_host::isolated()
     }
 
+    fn show_native_shell_menu(
+        &self,
+        session: u64,
+        screen_x: i32,
+        screen_y: i32,
+        owner: Option<WindowRef>,
+    ) -> Result<Option<u32>, ShellError> {
+        debug_assert!(!arke_core::fs::is_ui_thread());
+        crate::shell_host::show_native(session, screen_x, screen_y, owner)
+    }
+
     fn invoke_shell_menu(
         &self,
         session: u64,
