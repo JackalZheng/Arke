@@ -172,14 +172,29 @@ impl Explorer {
         // Shift+right-click: Show Arke's custom menu.
         #[cfg(windows)]
         if !extended {
+            native_menu_trace("open_context_menu_with: plain right-click, trying native menu");
             if let Some(result) = self.try_show_native_menu(position, extended, window) {
                 match result {
-                    Ok(()) => return,
+                    Ok(()) => {
+                        native_menu_trace("open_context_menu_with: native menu shown OK");
+                        return;
+                    }
                     Err(e) => {
+                        native_menu_trace(&format!(
+                            "open_context_menu_with: native menu FAILED ({e:?}), falling back to Arke menu"
+                        ));
                         log::warn!("Failed to show native context menu: {e:?}, falling back to Arke menu");
                     }
                 }
+            } else {
+                native_menu_trace(
+                    "open_context_menu_with: try_show_native_menu returned None (non-windows / no paths)",
+                );
             }
+        }
+        #[cfg(windows)]
+        if extended {
+            native_menu_trace("open_context_menu_with: Shift held, showing Arke's own menu");
         }
 
         let targets = self.menu_targets();
@@ -224,16 +239,30 @@ impl Explorer {
         } else {
             targets.iter().map(|(p, _)| p.clone()).collect()
         };
-        
+
+        native_menu_trace(&format!(
+            "try_show_native_menu: background={background} paths={} owner_set={} on_ui_thread={}",
+            paths.len(),
+            self.owner.is_some(),
+            arke_core::fs::is_ui_thread(),
+        ));
+
         if paths.is_empty() {
+            native_menu_trace("try_show_native_menu: no paths, returning Ok (no menu)");
             return Some(Ok(()));
         }
 
         // Request a shell menu session
         let session = match self.services.shell.shell_menu(&paths, background, extended) {
             Ok(menu) => menu.session,
-            Err(e) => return Some(Err(e)),
+            Err(e) => {
+                native_menu_trace(&format!("try_show_native_menu: shell_menu() FAILED: {e:?}"));
+                return Some(Err(e));
+            }
         };
+        native_menu_trace(&format!(
+            "try_show_native_menu: shell_menu() ok, session={session:#x}"
+        ));
 
         // Convert window position to screen coordinates
         let (screen_x, screen_y) = crate::popup::to_screen(window, position);
@@ -248,6 +277,9 @@ impl Explorer {
 
         match result {
             Ok(Some(cmd_id)) => {
+                native_menu_trace(&format!(
+                    "try_show_native_menu: user selected cmd_id={cmd_id}"
+                ));
                 // User selected a command, invoke it
                 let scale = window.scale_factor();
                 let client = (
@@ -260,15 +292,24 @@ impl Explorer {
                     client,
                     self.owner,
                 );
+                native_menu_trace(&format!(
+                    "try_show_native_menu: invoke_shell_menu -> {invoke_result:?}"
+                ));
                 self.services.shell.release_shell_menu(session);
                 Some(invoke_result.map(|_| ()))
             }
             Ok(None) => {
+                native_menu_trace(
+                    "try_show_native_menu: show_native_shell_menu -> Ok(None) (cancelled / empty)",
+                );
                 // User cancelled
                 self.services.shell.release_shell_menu(session);
                 Some(Ok(()))
             }
             Err(e) => {
+                native_menu_trace(&format!(
+                    "try_show_native_menu: show_native_shell_menu FAILED: {e:?}"
+                ));
                 self.services.shell.release_shell_menu(session);
                 Some(Err(e))
             }
@@ -1375,5 +1416,25 @@ mod menu_name_tests {
         let short = menu_name(&emoji);
         assert!(short.starts_with(family), "{short}");
         assert!(short.ends_with(&format!("x{family}.zip")), "{short}");
+    }
+}
+
+/// Temporary tracing for the native context-menu path (plain right-click, native-menu debug).
+/// Appends a line to `%TEMP%\arke-native-menu.log` (override with `ARKE_MENU_TRACE_FILE`) unless
+/// `ARKE_MENU_TRACE=0`. A right-click is rare, so a few appends per click are negligible.
+#[cfg(windows)]
+pub(super) fn native_menu_trace(msg: &str) {
+    use std::io::Write as _;
+    if std::env::var_os("ARKE_MENU_TRACE").as_deref() == Some(std::ffi::OsStr::new("0")) {
+        return;
+    }
+    let path = std::env::var_os("ARKE_MENU_TRACE_FILE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("arke-native-menu.log"));
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let _ = writeln!(f, "[{now}] {msg}");
     }
 }
