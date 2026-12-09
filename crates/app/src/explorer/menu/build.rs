@@ -243,7 +243,7 @@ impl Explorer {
             session,
             screen_x,
             screen_y,
-            Some(self.owner),
+            self.owner,
         );
 
         match result {
@@ -258,7 +258,7 @@ impl Explorer {
                     session,
                     cmd_id,
                     client,
-                    Some(self.owner),
+                    self.owner,
                 );
                 self.services.shell.release_shell_menu(session);
                 Some(invoke_result.map(|_| ()))

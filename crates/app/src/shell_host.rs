@@ -1873,7 +1873,8 @@ pub(crate) fn show_native(
         Ok(Err(e)) => Err(e),
         Err(_timeout) => {
             // Check if the host is still alive
-            if let Some(host) = HOST.lock().as_ref() {
+            let mut guard = HOST.lock();
+            if let Some(host) = guard.as_mut() {
                 if host.generation == generation && host.alive() {
                     log::warn!("menu host: ShowNative timed out");
                 }
