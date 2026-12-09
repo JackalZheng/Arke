@@ -682,10 +682,21 @@ fn handle(request: Request, window: HWND) {
             owner,
             done,
         } => {
-            let current = CURRENT.with(|c| c.borrow_mut().take());
-            let result = match current {
-                Some(s) if s.id == session => show_native_in(&s, screen_x, screen_y, owner),
-                _ => Err(PlatformError::MenuExpired),
+            // Read the handles under a short borrow and release it before showing, so the session
+            // stays in CURRENT during the modal TrackPopupMenuEx loop. That lets `wndproc` forward
+            // WM_INITMENUPOPUP etc. to the IContextMenu, so submenus ("Send to", "Open with",
+            // NanaZip) fill and owner-drawn icons paint.
+            let handles = CURRENT.with(|c| {
+                c.borrow()
+                    .as_ref()
+                    .filter(|s| s.id == session)
+                    .map(|s| (s.hmenu, s.owner))
+            });
+            let result = match handles {
+                Some((hmenu, hidden_owner)) => {
+                    show_native_in(hmenu, hidden_owner, screen_x, screen_y, owner)
+                }
+                None => Err(PlatformError::MenuExpired),
             };
             let _ = done.send(result);
         }
@@ -1611,24 +1622,36 @@ pub fn keyboard_cues_always() -> bool {
     asked.is_ok() && on.as_bool()
 }
 
-/// Shows the native Windows menu and returns the selected command ID (if any).
+/// Shows the native Windows menu and returns the selected command ID (if any). `hmenu` and
+/// `hidden_owner` belong to the session, which stays in `CURRENT` for the modal loop so `wndproc`
+/// can forward the menu messages to the IContextMenu (submenus, owner-drawn icons).
 fn show_native_in(
-    session: &Session,
+    hmenu: HMENU,
+    hidden_owner: HWND,
     screen_x: i32,
     screen_y: i32,
     owner: Option<WindowRef>,
 ) -> Result<Option<u32>, PlatformError> {
     use windows::Win32::UI::WindowsAndMessaging::{
-        TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+        PostMessageW, SetForegroundWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        TrackPopupMenuEx, WM_NULL,
     };
 
-    let owner_hwnd = owner.map_or(session.owner, |h| HWND(h.raw() as *mut _));
-    
-    // Forward menu messages to the IContextMenu interface
-    // SAFETY: hmenu is a valid menu handle from the session, owner_hwnd is valid
+    let owner_hwnd = owner.map_or(hidden_owner, |h| HWND(h.raw() as *mut _));
+
+    // A popup menu dismisses itself immediately unless its owner window is the foreground window.
+    // The owner here is our own (hidden) window on the menu thread, so take foreground first and
+    // post a null message after it closes: the documented idiom (TrackPopupMenu needs foreground).
+    // SAFETY: owner_hwnd is a valid window handle owned by this thread.
+    unsafe {
+        let _ = SetForegroundWindow(owner_hwnd);
+    }
+
+    // SAFETY: hmenu is a valid menu handle from the session; owner_hwnd is valid. Menu messages
+    // (WM_INITMENUPOPUP etc.) reach this thread's wndproc, which forwards them to the IContextMenu.
     let selected = unsafe {
         TrackPopupMenuEx(
-            session.hmenu,
+            hmenu,
             (TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD).0,
             screen_x,
             screen_y,
@@ -1637,13 +1660,15 @@ fn show_native_in(
         )
     };
 
-    // With TPM_RETURNCMD, TrackPopupMenuEx returns the command ID directly in .0 (0 means cancelled)
-    if selected.0 == 0 {
-        // User cancelled the menu
-        return Ok(None);
+    // SAFETY: owner_hwnd is valid; WM_NULL is a harmless no-op that lets the menu close cleanly.
+    unsafe {
+        let _ = PostMessageW(Some(owner_hwnd), WM_NULL, WPARAM(0), LPARAM(0));
     }
 
-    // The command ID is in .0 as i32, cast to u32
+    // With TPM_RETURNCMD, TrackPopupMenuEx returns the command ID directly in .0 (0 = cancelled).
+    if selected.0 == 0 {
+        return Ok(None);
+    }
     Ok(Some(selected.0 as u32))
 }
 

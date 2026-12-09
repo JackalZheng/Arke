@@ -223,7 +223,8 @@ impl Explorer {
         }
     }
 
-    /// Try to show the native Windows context menu. Returns None on non-Windows, or Some(result).
+    /// Try to show the native Windows context menu in-process (no cross-process host, no timeout).
+    /// Returns None on non-Windows, or Some(result); Some(Err) tells the caller to fall back.
     #[cfg(windows)]
     fn try_show_native_menu(
         &mut self,
@@ -231,7 +232,9 @@ impl Explorer {
         extended: bool,
         window: &Window,
     ) -> Option<Result<(), crate::shell::ShellError>> {
-        // Get paths to show menu for
+        use crate::platform::context_menu;
+        use crate::shell::ShellError;
+
         let targets = self.menu_targets();
         let background = targets.is_empty();
         let paths: Vec<PathBuf> = if background {
@@ -241,10 +244,9 @@ impl Explorer {
         };
 
         native_menu_trace(&format!(
-            "try_show_native_menu: background={background} paths={} owner_set={} on_ui_thread={}",
+            "try_show_native_menu(in-process): background={background} paths={} owner_set={}",
             paths.len(),
             self.owner.is_some(),
-            arke_core::fs::is_ui_thread(),
         ));
 
         if paths.is_empty() {
@@ -252,68 +254,52 @@ impl Explorer {
             return Some(Ok(()));
         }
 
-        // Request a shell menu session
-        let session = match self.services.shell.shell_menu(&paths, background, extended) {
+        // Build the real Windows shell menu in-process on the menu thread. That thread owns a
+        // hidden window whose wndproc forwards WM_INITMENUPOPUP / WM_DRAWITEM / WM_MEASUREITEM /
+        // WM_MENUCHAR to IContextMenu2/3, so submenus ("Send to", "Open with", NanaZip) and
+        // owner-drawn icons work. No host round-trip and no 60s timeout, unlike the old path.
+        let session = match context_menu::query(&paths, background, extended) {
             Ok(menu) => menu.session,
             Err(e) => {
-                native_menu_trace(&format!("try_show_native_menu: shell_menu() FAILED: {e:?}"));
-                return Some(Err(e));
+                native_menu_trace(&format!("try_show_native_menu: query() FAILED: {e:?}"));
+                return Some(Err(ShellError::from(e)));
             }
         };
         native_menu_trace(&format!(
-            "try_show_native_menu: shell_menu() ok, session={session:#x}"
+            "try_show_native_menu: query() ok, session={session:#x}"
         ));
 
-        // Convert window position to screen coordinates
         let (screen_x, screen_y) = crate::popup::to_screen(window, position);
 
-        // Show native menu and get selected command
-        let result = self.services.shell.show_native_shell_menu(
-            session,
-            screen_x,
-            screen_y,
-            self.owner,
-        );
+        // owner = None: TrackPopupMenuEx runs on the menu thread's own hidden window (the thread
+        // that owns it, so its wndproc forwards the menu messages). Arke's window is passed only
+        // when invoking, as the dialog parent and for the client->screen point.
+        let shown = context_menu::show_native_menu(session, screen_x, screen_y, None);
 
-        match result {
+        let result = match shown {
             Ok(Some(cmd_id)) => {
-                native_menu_trace(&format!(
-                    "try_show_native_menu: user selected cmd_id={cmd_id}"
-                ));
-                // User selected a command, invoke it
+                native_menu_trace(&format!("try_show_native_menu: selected cmd_id={cmd_id}"));
                 let scale = window.scale_factor();
                 let client = (
                     (f32::from(position.x) * scale).round() as i32,
                     (f32::from(position.y) * scale).round() as i32,
                 );
-                let invoke_result = self.services.shell.invoke_shell_menu(
-                    session,
-                    cmd_id,
-                    client,
-                    self.owner,
-                );
-                native_menu_trace(&format!(
-                    "try_show_native_menu: invoke_shell_menu -> {invoke_result:?}"
-                ));
-                self.services.shell.release_shell_menu(session);
-                Some(invoke_result.map(|_| ()))
+                let invoked = context_menu::invoke(session, cmd_id, client, self.owner)
+                    .map_err(ShellError::from);
+                native_menu_trace(&format!("try_show_native_menu: invoke -> {invoked:?}"));
+                invoked
             }
             Ok(None) => {
-                native_menu_trace(
-                    "try_show_native_menu: show_native_shell_menu -> Ok(None) (cancelled / empty)",
-                );
-                // User cancelled
-                self.services.shell.release_shell_menu(session);
-                Some(Ok(()))
+                native_menu_trace("try_show_native_menu: cancelled (Ok(None))");
+                Ok(())
             }
             Err(e) => {
-                native_menu_trace(&format!(
-                    "try_show_native_menu: show_native_shell_menu FAILED: {e:?}"
-                ));
-                self.services.shell.release_shell_menu(session);
-                Some(Err(e))
+                native_menu_trace(&format!("try_show_native_menu: show FAILED: {e:?}"));
+                Err(ShellError::from(e))
             }
-        }
+        };
+        context_menu::release(session);
+        Some(result)
     }
 
     /// A right press on items: makes their menu now, reading the Windows menu while the button
