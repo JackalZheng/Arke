@@ -173,30 +173,26 @@ impl Explorer {
         #[cfg(windows)]
         if !extended {
             native_menu_trace("open_context_menu_with: plain right-click, trying native menu");
-            if let Some(result) = self.try_show_native_menu(position, extended, window) {
-                match result {
-                    Ok(()) => {
-                        native_menu_trace("open_context_menu_with: native menu shown OK");
-                        return;
-                    }
-                    Err(e) => {
-                        native_menu_trace(&format!(
-                            "open_context_menu_with: native menu FAILED ({e:?}), falling back to Arke menu"
-                        ));
-                        log::warn!("Failed to show native context menu: {e:?}, falling back to Arke menu");
-                    }
-                }
-            } else {
-                native_menu_trace(
-                    "open_context_menu_with: try_show_native_menu returned None (non-windows / no paths)",
-                );
+            if self.start_native_menu(position, window, cx) {
+                return;
             }
+            native_menu_trace("open_context_menu_with: native menu not started, Arke's menu");
         }
         #[cfg(windows)]
         if extended {
             native_menu_trace("open_context_menu_with: Shift held, showing Arke's own menu");
         }
+        self.open_arke_context_menu(position, extended, window, cx);
+    }
 
+    /// Arke's own menu (Shift+right-click, and the fallback when the native one fails).
+    fn open_arke_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        extended: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let targets = self.menu_targets();
         let (mut menu, early_events) = match self.context_menu.early.take() {
             Some(early)
@@ -223,17 +219,34 @@ impl Explorer {
         }
     }
 
-    /// Try to show the native Windows context menu in-process (no cross-process host, no timeout).
-    /// Returns None on non-Windows, or Some(result); Some(Err) tells the caller to fall back.
+    /// Starts the native Windows context menu without blocking the UI thread: the menu is modal
+    /// (`TrackPopupMenuEx` runs until the user picks or dismisses), so reading it, showing it and
+    /// running the choice all happen on a background thread, while this window keeps pumping
+    /// messages (a blocked UI thread gets the window ghosted as "Not Responding"). The menu itself
+    /// stays on the menu thread with its own hidden owner window. Returns false when it could not
+    /// be started (the caller shows Arke's menu); true when started, or ignored on purpose.
     #[cfg(windows)]
-    fn try_show_native_menu(
+    fn start_native_menu(
         &mut self,
         position: Point<Pixels>,
-        extended: bool,
-        window: &Window,
-    ) -> Option<Result<(), crate::shell::ShellError>> {
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         use crate::platform::context_menu;
-        use crate::shell::ShellError;
+
+        /// One native menu at a time: the menu thread keeps a single session, and a second popup
+        /// (a right-click while one is open) would replace it under the first.
+        static NATIVE_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+
+        /// Clears the flag when the background work ends, however it ends.
+        struct OpenGuard;
+        impl Drop for OpenGuard {
+            fn drop(&mut self) {
+                NATIVE_MENU_OPEN.store(false, Ordering::Release);
+            }
+        }
 
         let targets = self.menu_targets();
         let background = targets.is_empty();
@@ -244,62 +257,79 @@ impl Explorer {
         };
 
         native_menu_trace(&format!(
-            "try_show_native_menu(in-process): background={background} paths={} owner_set={}",
+            "start_native_menu(async): background={background} paths={} owner_set={}",
             paths.len(),
             self.owner.is_some(),
         ));
 
         if paths.is_empty() {
-            native_menu_trace("try_show_native_menu: no paths, returning Ok (no menu)");
-            return Some(Ok(()));
+            native_menu_trace("start_native_menu: no paths, no menu");
+            return true;
+        }
+        if NATIVE_MENU_OPEN.swap(true, Ordering::AcqRel) {
+            native_menu_trace("start_native_menu: a native menu is open already, ignoring");
+            return true;
         }
 
-        // Build the real Windows shell menu in-process on the menu thread. That thread owns a
-        // hidden window whose wndproc forwards WM_INITMENUPOPUP / WM_DRAWITEM / WM_MEASUREITEM /
-        // WM_MENUCHAR to IContextMenu2/3, so submenus ("Send to", "Open with", NanaZip) and
-        // owner-drawn icons work. No host round-trip and no 60s timeout, unlike the old path.
-        let session = match context_menu::query(&paths, background, extended) {
-            Ok(menu) => menu.session,
-            Err(e) => {
-                native_menu_trace(&format!("try_show_native_menu: query() FAILED: {e:?}"));
-                return Some(Err(ShellError::from(e)));
-            }
-        };
-        native_menu_trace(&format!(
-            "try_show_native_menu: query() ok, session={session:#x}"
-        ));
-
+        // Follows Arke's effective theme (dark, light or the system's, as resolved).
+        context_menu::set_menu_dark(crate::theme::is_dark());
         let (screen_x, screen_y) = crate::popup::to_screen(window, position);
+        let scale = window.scale_factor();
+        let client = (
+            (f32::from(position.x) * scale).round() as i32,
+            (f32::from(position.y) * scale).round() as i32,
+        );
+        let owner = self.owner;
 
-        // owner = None: TrackPopupMenuEx runs on the menu thread's own hidden window (the thread
-        // that owns it, so its wndproc forwards the menu messages). Arke's window is passed only
-        // when invoking, as the dialog parent and for the client->screen point.
-        let shown = context_menu::show_native_menu(session, screen_x, screen_y, None);
-
-        let result = match shown {
-            Ok(Some(cmd_id)) => {
-                native_menu_trace(&format!("try_show_native_menu: selected cmd_id={cmd_id}"));
-                let scale = window.scale_factor();
-                let client = (
-                    (f32::from(position.x) * scale).round() as i32,
-                    (f32::from(position.y) * scale).round() as i32,
-                );
-                let invoked = context_menu::invoke(session, cmd_id, client, self.owner)
-                    .map_err(ShellError::from);
-                native_menu_trace(&format!("try_show_native_menu: invoke -> {invoked:?}"));
-                invoked
-            }
-            Ok(None) => {
-                native_menu_trace("try_show_native_menu: cancelled (Ok(None))");
-                Ok(())
-            }
-            Err(e) => {
-                native_menu_trace(&format!("try_show_native_menu: show FAILED: {e:?}"));
-                Err(ShellError::from(e))
-            }
-        };
-        context_menu::release(session);
-        Some(result)
+        cx.spawn_in(window, async move |this, cx| {
+            let work = cx.background_executor().spawn(async move {
+                let _open = OpenGuard;
+                // Read, show and run on the menu thread's own session; owner None for the popup
+                // so it belongs to that thread's hidden window, whose wndproc forwards the menu
+                // messages (submenus, owner-drawn icons). Arke's window is only the dialog parent.
+                let session = match context_menu::query(&paths, background, false) {
+                    Ok(menu) => menu.session,
+                    Err(e) => {
+                        native_menu_trace(&format!("native menu: query() FAILED: {e:?}"));
+                        return Err(format!("{e:?}"));
+                    }
+                };
+                native_menu_trace(&format!("native menu: query() ok, session={session:#x}"));
+                let result = match context_menu::show_native_menu(session, screen_x, screen_y, None)
+                {
+                    Ok(Some(cmd_id)) => {
+                        native_menu_trace(&format!("native menu: selected cmd_id={cmd_id}"));
+                        let invoked = context_menu::invoke(session, cmd_id, client, owner);
+                        native_menu_trace(&format!("native menu: invoke -> {invoked:?}"));
+                        if let Err(e) = invoked {
+                            // The menu was shown and a command chosen: no second menu for this.
+                            log::warn!("native context menu command failed: {e:?}");
+                        }
+                        Ok(())
+                    }
+                    Ok(None) => {
+                        native_menu_trace("native menu: cancelled");
+                        Ok(())
+                    }
+                    Err(e) => {
+                        native_menu_trace(&format!("native menu: show FAILED: {e:?}"));
+                        Err(format!("{e:?}"))
+                    }
+                };
+                context_menu::release(session);
+                result
+            });
+            let outcome: Result<(), String> = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Err(why) = outcome {
+                    log::warn!("Failed to show native context menu: {why}, using Arke's menu");
+                    this.open_arke_context_menu(position, false, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        true
     }
 
     /// A right press on items: makes their menu now, reading the Windows menu while the button

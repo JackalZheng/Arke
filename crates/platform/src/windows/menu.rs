@@ -25,7 +25,7 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1622,6 +1622,123 @@ pub fn keyboard_cues_always() -> bool {
     asked.is_ok() && on.as_bool()
 }
 
+/// Whether native menus draw dark: Arke's effective theme, set by the app before each popup.
+static MENU_DARK: AtomicBool = AtomicBool::new(false);
+
+/// Tells the native popup menu whether to draw dark (Arke's dark theme) or light.
+pub fn set_menu_dark(dark: bool) {
+    MENU_DARK.store(dark, Ordering::Relaxed);
+}
+
+/// The undocumented uxtheme entry points dark menus need, found by ordinal (the way Notepad++ and
+/// Explorer++ do); any may be missing on a given Windows build.
+struct DarkApi {
+    /// #135: `SetPreferredAppMode` (1903+), `AllowDarkModeForApp` before it.
+    app_mode: Option<unsafe extern "system" fn(i32) -> i32>,
+    /// #133: `AllowDarkModeForWindow`.
+    allow_window: Option<unsafe extern "system" fn(HWND, windows::core::BOOL) -> windows::core::BOOL>,
+    /// #136: `FlushMenuThemes`.
+    flush_menus: Option<unsafe extern "system" fn()>,
+    /// #104: `RefreshImmersiveColorPolicyState`.
+    refresh_policy: Option<unsafe extern "system" fn()>,
+    /// Windows build; 18362 (1903) is where #135 takes a mode instead of a bool.
+    build: u32,
+}
+
+fn dark_api() -> Option<&'static DarkApi> {
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    static API: OnceLock<Option<DarkApi>> = OnceLock::new();
+    API.get_or_init(|| {
+        // 1809 (17763) is the first build with dark menus at all.
+        let build = super::windows_version().map_or(0, |(_, _, build)| build);
+        if build < 17763 {
+            return None;
+        }
+        // SAFETY: a DLL load restricted to System32; uxtheme stays loaded for the process.
+        let module =
+            unsafe { LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+                .ok()?;
+        let by_ordinal = |ordinal: usize| {
+            // SAFETY: an ordinal is passed as the "name" pointer, the documented way.
+            unsafe { GetProcAddress(module, PCSTR(ordinal as *const u8)) }
+        };
+        // SAFETY: each signature is the one these entry points have on 1809 and later.
+        Some(unsafe {
+            DarkApi {
+                app_mode: by_ordinal(135).map(|f| {
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, _>(f)
+                }),
+                allow_window: by_ordinal(133).map(|f| {
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, _>(f)
+                }),
+                flush_menus: by_ordinal(136).map(|f| {
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, _>(f)
+                }),
+                refresh_policy: by_ordinal(104).map(|f| {
+                    std::mem::transmute::<unsafe extern "system" fn() -> isize, _>(f)
+                }),
+                build,
+            }
+        })
+    })
+    .as_ref()
+}
+
+/// Makes the popup menu owned by `hwnd` follow Arke's theme instead of the system's. Best effort:
+/// these are undocumented, so anything missing is skipped silently and the menu stays as it was.
+fn apply_menu_theme(hwnd: HWND, dark: bool) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    use windows::Win32::UI::Controls::SetWindowTheme;
+
+    let Some(api) = dark_api() else {
+        return;
+    };
+    // SAFETY: the pointers were found in uxtheme.dll for these signatures; hwnd is a live window of
+    // this thread. 2 is ForceDark, 3 ForceLight (1903+); before that, a plain allow/disallow.
+    unsafe {
+        if let Some(app_mode) = api.app_mode {
+            let _ = app_mode(if api.build >= 18362 {
+                if dark { 2 } else { 3 }
+            } else {
+                i32::from(dark)
+            });
+        }
+        if let Some(allow_window) = api.allow_window {
+            let _ = allow_window(hwnd, windows::core::BOOL::from(dark));
+        }
+        if let Some(refresh) = api.refresh_policy {
+            refresh();
+        }
+    }
+    let value = windows::core::BOOL::from(dark);
+    // SAFETY: hwnd is valid; value is correctly sized for the attribute.
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const value).cast(),
+            u32::try_from(size_of::<windows::core::BOOL>()).unwrap_or(4),
+        )
+    };
+    // SAFETY: hwnd is valid; the names are static.
+    let _ = unsafe {
+        SetWindowTheme(
+            hwnd,
+            if dark {
+                w!("DarkMode_Explorer")
+            } else {
+                w!("Explorer")
+            },
+            PCWSTR::null(),
+        )
+    };
+    // SAFETY: as above; drops the menu themes cached for the previous mode.
+    if let Some(flush) = api.flush_menus {
+        unsafe { flush() };
+    }
+}
 /// Shows the native Windows menu and returns the selected command ID (if any). `hmenu` and
 /// `hidden_owner` belong to the session, which stays in `CURRENT` for the modal loop so `wndproc`
 /// can forward the menu messages to the IContextMenu (submenus, owner-drawn icons).
@@ -1638,6 +1755,7 @@ fn show_native_in(
     };
 
     let owner_hwnd = owner.map_or(hidden_owner, |h| HWND(h.raw() as *mut _));
+    apply_menu_theme(owner_hwnd, MENU_DARK.load(Ordering::Relaxed));
 
     // A popup menu dismisses itself immediately unless its owner window is the foreground window.
     // The owner here is our own (hidden) window on the menu thread, so take foreground first and
